@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Clappy Nerd</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0d0d1f;
+      display: flex; justify-content: center; align-items: center;
+      overflow: hidden;
+      font-family: 'Courier New', Courier, monospace;
+    }
+    #gameCanvas {
+      display: block;
+      max-height: 100vh;
+      max-width: 100vw;
+      border-radius: 8px;
+      box-shadow: 0 0 60px rgba(64,148,255,0.35), 0 0 120px rgba(64,148,255,0.1);
+    }
+  </style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+'use strict';
+
+// ── Polyfill roundRect ────────────────────────────────────────────────────────
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r = 0) {
+    const R = Math.min(typeof r === 'number' ? r : r[0] || 0, w/2, h/2);
+    this.moveTo(x + R, y);
+    this.lineTo(x + w - R, y);
+    this.arcTo(x+w, y,   x+w, y+h, R);
+    this.lineTo(x+w, y+h-R);
+    this.arcTo(x+w, y+h, x,   y+h, R);
+    this.lineTo(x+R, y+h);
+    this.arcTo(x,   y+h, x,   y,   R);
+    this.lineTo(x,   y+R);
+    this.arcTo(x,   y,   x+w, y,   R);
+    this.closePath();
+  };
+}
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+const W = 480, H = 640;
+const GRAVITY_MIN   = 0.24;   // gravity at game start
+const GRAVITY_MAX   = 0.46;   // gravity after ~5 s (300 frames)
+const GRAVITY_RAMP  = 300;    // frames to reach full gravity
+const JUMP_VEL      = -9.4;
+const NERD_X        = 108;
+const NERD_R        = 17;
+const PIPE_W        = 76;
+const PIPE_GAP      = 170;
+const BASE_SPEED    = 2.3;
+const PIPE_INTERVAL = 108;    // frames between spawns
+const CALIB_CLAPS   = 3;
+const CLAP_COOLDOWN = 480;    // ms debounce
+const INIT_THRESH   = 0.13;   // pre-calibration detection floor
+
+const BOOK_COLORS = [
+  '#c0392b','#e67e22','#f39c12','#27ae60',
+  '#16a085','#2980b9','#8e44ad','#d81b60',
+  '#795548','#546e7a',
+];
+
+// ── State machine ─────────────────────────────────────────────────────────────
+const S = { PERM:'perm', CALIB:'calib', READY:'ready', PLAY:'play', DEAD:'dead' };
+let state = S.PERM;
+
+// ── Audio ─────────────────────────────────────────────────────────────────────
+let audioCtx, analyser;
+let calibPeaks  = [];
+let clapThresh  = INIT_THRESH;
+let lastClapMs  = 0;
+let micLevel    = 0;
+let clapFlash   = 0;
+
+async function startMic() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.25;
+    audioCtx.createMediaStreamSource(stream).connect(analyser);
+    state = S.CALIB;
+  } catch (err) {
+    alert('Microphone access is required to play Clappy Nerd.\nPlease allow mic access and refresh the page.');
+  }
+}
+
+function sampleMic() {
+  if (!analyser) return 0;
+  const buf = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(buf);
+  let peak = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const v = Math.abs(buf[i] - 128) / 128;
+    if (v > peak) peak = v;
+  }
+  return peak;
+}
+
+function pollClap() {
+  const amp = sampleMic();
+  micLevel   = amp;
+  const now  = performance.now();
+  if (amp > clapThresh && now - lastClapMs > CLAP_COOLDOWN) {
+    lastClapMs = now;
+    clapFlash  = 1;
+    return { clapped: true, peak: amp };
+  }
+  return { clapped: false, peak: amp };
+}
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let nerdY, nerdVY, score, hiScore = 0, pipes, frameN, shakeTicks;
+let particles = [], clouds = [], floatTexts = [];
+
+function initGame() {
+  nerdY      = H / 2;
+  nerdVY     = 0;
+  score      = 0;
+  pipes      = [];
+  frameN     = 0;
+  shakeTicks = 0;
+  particles  = [];
+  floatTexts = [];
+  clouds = Array.from({ length: 5 }, (_, i) => ({
+    x     : i * 110 + 20,
+    y     : 40 + Math.random() * 100,
+    w     : 55 + Math.random() * 70,
+    speed : 0.28 + Math.random() * 0.35,
+  }));
+}
+
+// ── Canvas ────────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+canvas.width  = W;
+canvas.height = H;
+
+// ── Background ────────────────────────────────────────────────────────────────
+const skyGrad = (() => {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0,    '#78c8ef');
+  g.addColorStop(0.65, '#aadff5');
+  g.addColorStop(1,    '#c3edb0');
+  return g;
+})();
+
+function drawBg() {
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, H);
+  // ground stripe
+  ctx.fillStyle = '#5a8c38';
+  ctx.fillRect(0, H-60, W, 60);
+  ctx.fillStyle = '#3d6627';
+  ctx.fillRect(0, H-60, W, 7);
+  // clouds
+  ctx.fillStyle = 'rgba(255,255,255,0.82)';
+  for (const c of clouds) {
+    ctx.beginPath();
+    ctx.ellipse(c.x,             c.y,      c.w*0.50, 17, 0, 0, Math.PI*2);
+    ctx.ellipse(c.x + c.w*0.22,  c.y - 13, c.w*0.30, 14, 0, 0, Math.PI*2);
+    ctx.ellipse(c.x - c.w*0.22,  c.y -  8, c.w*0.26, 12, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+// ── Nerd character ────────────────────────────────────────────────────────────
+function drawNerd(cx, cy, vy) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  const angle = Math.max(-0.44, Math.min(0.52, vy * 0.042));
+  ctx.rotate(angle);
+
+  // body
+  ctx.fillStyle = '#2f6db5';
+  ctx.fillRect(-11, 4, 22, 20);
+
+  // collar
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.moveTo(-4, 4); ctx.lineTo(0, 11); ctx.lineTo(4, 4);
+  ctx.fill();
+
+  // tie
+  ctx.fillStyle = '#b71c1c';
+  ctx.beginPath();
+  ctx.moveTo(-2.5, 4); ctx.lineTo(2.5, 4);
+  ctx.lineTo(3.5, 18); ctx.lineTo(0, 23); ctx.lineTo(-3.5, 18);
+  ctx.closePath(); ctx.fill();
+
+  // pocket protector
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.fillRect(4, 7, 9, 11);
+  ctx.fillStyle = '#2f6db5';
+  ctx.fillRect(4, 6, 9, 3);
+  const pens = ['#e53935', '#1565c0', '#f9a825'];
+  pens.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(5 + i*2.8, 7, 2, 10); });
+
+  // head
+  ctx.fillStyle = '#fddbb4';
+  ctx.beginPath(); ctx.arc(0, -7, 15, 0, Math.PI*2); ctx.fill();
+
+  // hair base
+  ctx.fillStyle = '#2d1c06';
+  ctx.beginPath(); ctx.arc(0, -7, 15, -Math.PI, 0); ctx.fill();
+  // spiky tufts
+  const tufts = [[-12,-18,-7,-31],[-4,-20,1,-34],[4,-21,9,-29],[10,-18,14,-27]];
+  for (const [ax,ay,bx,by] of tufts) {
+    ctx.beginPath();
+    ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.lineTo(ax+7, ay+2);
+    ctx.fill();
+  }
+
+  // glasses lenses (tinted)
+  ctx.fillStyle = 'rgba(180,225,255,0.35)';
+  ctx.beginPath(); ctx.arc(-6.5, -8, 6.2, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc( 6.5, -8, 6.2, 0, Math.PI*2); ctx.fill();
+  // lens outline
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 1.9;
+  ctx.beginPath(); ctx.arc(-6.5, -8, 6.2, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.arc( 6.5, -8, 6.2, 0, Math.PI*2); ctx.stroke();
+  // bridge & temples
+  ctx.beginPath(); ctx.moveTo(-0.3,-8); ctx.lineTo(0.3,-8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-12.7,-8); ctx.lineTo(-16,-9); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo( 12.7,-8); ctx.lineTo( 16,-9); ctx.stroke();
+
+  // pupils
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(-6.5, -8, 2.9, 0, Math.PI*2);
+  ctx.arc( 6.5, -8, 2.9, 0, Math.PI*2);
+  ctx.fill();
+
+  // glints
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.beginPath();
+  ctx.arc(-8, -10, 1.6, 0, Math.PI*2);
+  ctx.arc( 5, -10, 1.6, 0, Math.PI*2);
+  ctx.fill();
+
+  // mouth
+  ctx.strokeStyle = '#b0724a'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(0, -3, 5, 0.1*Math.PI, 0.9*Math.PI); ctx.stroke();
+
+  ctx.restore();
+}
+
+// ── Book piles ────────────────────────────────────────────────────────────────
+function drawBook(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w, h);
+  // spine highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.22)';
+  ctx.fillRect(x, y, 5, h);
+  // shadow edge
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.fillRect(x+w-3, y, 3, h);
+  // top edge
+  ctx.fillStyle = 'rgba(255,255,255,0.14)';
+  ctx.fillRect(x, y, w, 2);
+  // title stripe
+  if (h > 10) {
+    ctx.fillStyle = 'rgba(255,255,255,0.28)';
+    ctx.fillRect(x+7, y + Math.floor(h*0.3), w-12, 2);
+  }
+}
+
+function drawBookPile(x, gapCenter, isTop) {
+  const half   = PIPE_GAP / 2;
+  const startY = isTop ? 0 : gapCenter + half;
+  const endY   = isTop ? gapCenter - half : H - 60;
+  const pileH  = endY - startY;
+  if (pileH <= 0) return;
+
+  const BH   = 19;
+  const seed = (x / PIPE_W | 0) * 17 + (isTop ? 0 : 100);
+  const total = Math.ceil(pileH / BH);
+
+  for (let i = 0; i < total; i++) {
+    const by = startY + i * BH;
+    const bh = Math.min(BH-1, endY-by);
+    if (bh <= 0) break;
+    const idx    = (seed + i*3) % BOOK_COLORS.length;
+    const narrow = (seed + i*7) % 5;
+    drawBook(x + narrow/2, by, PIPE_W-narrow, bh, BOOK_COLORS[idx]);
+  }
+
+  // shelf cap at gap edge
+  const capY = isTop ? endY-5 : startY;
+  ctx.fillStyle = '#4e342e';
+  ctx.shadowColor    = 'rgba(0,0,0,0.45)';
+  ctx.shadowBlur     = 5;
+  ctx.shadowOffsetY  = isTop ? 4 : -4;
+  ctx.fillRect(x-6, capY, PIPE_W+12, 7);
+  ctx.shadowBlur = ctx.shadowOffsetY = 0;
+}
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+function burst(x, y, color, n = 8) {
+  for (let i = 0; i < n; i++) {
+    const a  = (Math.PI*2*i)/n + Math.random()*0.4;
+    const sp = 2 + Math.random()*3.5;
+    particles.push({ x, y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, r:3+Math.random()*3, life:1, color });
+  }
+}
+
+function updateParticles() {
+  particles = particles.filter(p => p.life > 0.05);
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.18;
+    p.r *= 0.97; p.life -= 0.032;
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle   = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── Floating text ─────────────────────────────────────────────────────────────
+function addFloat(text, x, y, color = '#fff') {
+  floatTexts.push({ text, x, y, vy:-1.3, life:1, color });
+}
+
+function updateFloats() {
+  floatTexts = floatTexts.filter(t => t.life > 0.05);
+  for (const t of floatTexts) {
+    t.y += t.vy; t.life -= 0.022;
+    ctx.globalAlpha = t.life;
+    ctx.fillStyle   = t.color;
+    ctx.font        = 'bold 16px "Courier New"';
+    ctx.textAlign   = 'center';
+    ctx.fillText(t.text, t.x, t.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── HUD (in-game) ─────────────────────────────────────────────────────────────
+function drawHUD() {
+  // score
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px "Courier New"';
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillText(score, W/2+2, 72);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(score, W/2, 70);
+
+  // mic level bar (top-right)
+  const bw=64, bh=8, bx=W-bw-12, by=14;
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 3); ctx.fill();
+  const fill = Math.min(bw, micLevel*bw*3.5);
+  ctx.fillStyle = micLevel > clapThresh ? '#2ecc71' : '#3498db';
+  ctx.beginPath(); ctx.roundRect(bx, by, fill, bh, 3); ctx.fill();
+  // threshold line
+  const tm = bx + Math.min(bw, clapThresh*bw*3.5);
+  ctx.strokeStyle = '#f1c40f'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(tm, by-2); ctx.lineTo(tm, by+bh+2); ctx.stroke();
+
+  // clap ripple
+  if (clapFlash > 0) {
+    const r = (1-clapFlash)*55 + 15;
+    ctx.strokeStyle = `rgba(255,230,30,${clapFlash*0.85})`;
+    ctx.lineWidth   = 3.5 * clapFlash;
+    ctx.beginPath(); ctx.arc(NERD_X, nerdY, r, 0, Math.PI*2); ctx.stroke();
+  }
+}
+
+// ── Screen: permission ────────────────────────────────────────────────────────
+function drawPermScreen() {
+  ctx.fillStyle = 'rgba(10,12,30,0.93)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+
+  ctx.font = 'bold 60px "Courier New"';
+  ctx.fillStyle = '#f1c40f';
+  ctx.fillText('CLAPPY', W/2, 180);
+  ctx.fillText('NERD', W/2, 252);
+
+  ctx.font = '15px "Courier New"';
+  ctx.fillStyle = '#6688aa';
+  ctx.fillText('The microphone-powered Flappy Bird', W/2, 292);
+
+  // mic graphic
+  const mx = W/2, my = 378;
+  ctx.fillStyle = 'rgba(60,140,255,0.14)';
+  ctx.beginPath(); ctx.arc(mx, my, 46, 0, Math.PI*2); ctx.fill();
+  ctx.strokeStyle = '#4a90e2'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(mx, my, 46, 0, Math.PI*2); ctx.stroke();
+
+  ctx.fillStyle = '#7db8f7';
+  ctx.fillRect(mx-10, my-24, 20, 34);
+  ctx.beginPath(); ctx.arc(mx, my-24, 10, Math.PI, 0); ctx.fill();
+  ctx.strokeStyle = '#7db8f7'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(mx, my+2, 20, 0, Math.PI);
+  ctx.moveTo(mx, my+22); ctx.lineTo(mx, my+37);
+  ctx.moveTo(mx-13, my+37); ctx.lineTo(mx+13, my+37);
+  ctx.stroke();
+
+  // button
+  const bx=W/2-125, by=460, bw=250, bh=54;
+  ctx.fillStyle = '#1565c0';
+  ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 10); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.roundRect(bx, by, bw, 27, [10, 10, 0, 0]); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px "Courier New"';
+  ctx.fillText('🎤  Allow Microphone', W/2, by+35);
+
+  ctx.fillStyle = '#445';
+  ctx.font = '13px "Courier New"';
+  ctx.fillText('click anywhere to continue', W/2, 544);
+}
+
+// ── Screen: calibration ───────────────────────────────────────────────────────
+function drawCalibScreen() {
+  ctx.fillStyle = 'rgba(10,12,30,0.93)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+
+  ctx.font = 'bold 30px "Courier New"';
+  ctx.fillStyle = '#f1c40f';
+  ctx.fillText('CALIBRATION', W/2, 90);
+
+  ctx.font = '15px "Courier New"';
+  ctx.fillStyle = '#8899bb';
+  ctx.fillText(`Clap ${CALIB_CLAPS} times so the game`, W/2, 133);
+  ctx.fillText('can recognise YOUR clap', W/2, 158);
+
+  // progress dots
+  for (let i = 0; i < CALIB_CLAPS; i++) {
+    const dx   = W/2 + (i - (CALIB_CLAPS-1)/2) * 58;
+    const done = i < calibPeaks.length;
+    const cur  = i === calibPeaks.length;
+    ctx.fillStyle = done ? '#27ae60' : 'rgba(255,255,255,0.1)';
+    ctx.beginPath(); ctx.arc(dx, 232, 18, 0, Math.PI*2); ctx.fill();
+    if (cur) {
+      const p = 0.5 + 0.5*Math.sin(Date.now()/250);
+      ctx.strokeStyle = `rgba(241,196,15,${0.5+p*0.5})`; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(dx, 232, 23, 0, Math.PI*2); ctx.stroke();
+    }
+    if (done) {
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 18px "Courier New"';
+      ctx.fillText('✓', dx, 238);
+    }
+  }
+
+  ctx.font = 'bold 21px "Courier New"';
+  ctx.fillStyle = calibPeaks.length >= CALIB_CLAPS ? '#27ae60' : '#fff';
+  ctx.fillText(
+    calibPeaks.length >= CALIB_CLAPS
+      ? '✓  Calibrated! Starting…'
+      : `👏  Clap ${calibPeaks.length+1} of ${CALIB_CLAPS}`,
+    W/2, 300
+  );
+
+  // level bar
+  const bw=240, bh=22, bx=W/2-120, by=368;
+  ctx.fillStyle = 'rgba(255,255,255,0.07)';
+  ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 5); ctx.fill();
+  const filled = Math.min(bw, micLevel*bw*3.5);
+  ctx.fillStyle = micLevel > clapThresh ? '#27ae60' : '#2980b9';
+  ctx.beginPath(); ctx.roundRect(bx, by, filled, bh, 5); ctx.fill();
+  const tx = bx + Math.min(bw, clapThresh*bw*3.5);
+  ctx.strokeStyle = '#f1c40f'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(tx, by-4); ctx.lineTo(tx, by+bh+4); ctx.stroke();
+  ctx.fillStyle = '#f1c40f'; ctx.font = '11px "Courier New"';
+  ctx.fillText('threshold', tx, by+bh+17);
+  ctx.fillStyle = '#667'; ctx.font = '13px "Courier New"';
+  ctx.fillText('microphone level', W/2, by-14);
+
+  const p2 = 0.5 + 0.5*Math.sin(Date.now()/280);
+  ctx.font = `${40+p2*9}px serif`;
+  ctx.globalAlpha = 0.85 + p2*0.15;
+  ctx.fillText('👏', W/2, 494);
+  ctx.globalAlpha = 1;
+}
+
+// ── Screen: ready ─────────────────────────────────────────────────────────────
+function drawReadyScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+
+  const px=W/2-150, py=174, pw=300, ph=262;
+  ctx.fillStyle = 'rgba(12,18,48,0.90)';
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 14); ctx.fill();
+  ctx.strokeStyle = '#2c4a8a'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 14); ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 32px "Courier New"';
+  ctx.fillStyle = '#f1c40f';
+  ctx.fillText('CLAPPY NERD', W/2, py+52);
+
+  ctx.font = '15px "Courier New"';
+  ctx.fillStyle = '#99aacc';
+  ctx.fillText('Avoid the book piles', W/2, py+90);
+  ctx.fillText('Clap to fly!', W/2, py+114);
+
+  if (hiScore > 0) {
+    ctx.fillStyle = '#f1c40f'; ctx.font = '14px "Courier New"';
+    ctx.fillText(`Best score: ${hiScore}`, W/2, py+148);
+  }
+
+  const p = 0.5 + 0.5*Math.sin(Date.now()/300);
+  ctx.font = `${36+p*8}px serif`;
+  ctx.globalAlpha = 0.75+p*0.25;
+  ctx.fillText('👏', W/2, py+202);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = `rgba(255,255,255,${0.4+p*0.5})`;
+  ctx.font = '14px "Courier New"';
+  ctx.fillText('Clap to begin!', W/2, py+240);
+}
+
+// ── Screen: dead ─────────────────────────────────────────────────────────────
+function drawDeadScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.62)';
+  ctx.fillRect(0, 0, W, H);
+
+  const px=W/2-150, py=H/2-175, pw=300, ph=345;
+  ctx.fillStyle = 'rgba(14,8,28,0.93)';
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 14); ctx.fill();
+  ctx.strokeStyle = '#5a2020'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 14); ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 30px "Courier New"';
+  ctx.fillStyle = '#e74c3c';
+  ctx.fillText('GAME OVER', W/2, py+55);
+
+  ctx.font = '14px "Courier New"'; ctx.fillStyle = '#888';
+  ctx.fillText('Score', W/2, py+100);
+  ctx.font = 'bold 52px "Courier New"'; ctx.fillStyle = '#fff';
+  ctx.fillText(score, W/2, py+154);
+
+  ctx.font = '13px "Courier New"'; ctx.fillStyle = '#888';
+  ctx.fillText('Best', W/2, py+196);
+  ctx.font = 'bold 24px "Courier New"'; ctx.fillStyle = '#f1c40f';
+  ctx.fillText(hiScore, W/2, py+228);
+
+  const p = 0.5 + 0.5*Math.sin(Date.now()/400);
+  ctx.font = `${28+p*6}px serif`;
+  ctx.globalAlpha = 0.7+p*0.3;
+  ctx.fillText('👏', W/2, py+280);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = `rgba(255,255,255,${0.4+p*0.5})`;
+  ctx.font = '14px "Courier New"';
+  ctx.fillText('Clap to play again!', W/2, py+318);
+}
+
+// ── Pipe management ───────────────────────────────────────────────────────────
+function pipeSpeed() { return BASE_SPEED + score * 0.07; }
+
+function spawnPipe() {
+  // keep gap center safely inside the playfield
+  const minC = 210, maxC = H - 60 - PIPE_GAP/2 - 80;
+  const gapCenter = minC + Math.random() * (maxC - minC);
+  pipes.push({ x: W + 20, gapCenter, scored: false });
+}
+
+// ── Collision ─────────────────────────────────────────────────────────────────
+function hitTest() {
+  if (nerdY - NERD_R < 0 || nerdY + NERD_R > H - 60) return true;
+  for (const p of pipes) {
+    if (NERD_X + NERD_R > p.x && NERD_X - NERD_R < p.x + PIPE_W) {
+      if (nerdY - NERD_R < p.gapCenter - PIPE_GAP/2 ||
+          nerdY + NERD_R > p.gapCenter + PIPE_GAP/2) return true;
+    }
+  }
+  return false;
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+function update() {
+  for (const c of clouds) {
+    c.x -= c.speed;
+    if (c.x + c.w < 0) { c.x = W + 10; c.y = 40 + Math.random()*100; }
+  }
+  clapFlash = Math.max(0, clapFlash - 0.04);
+  if (state !== S.PLAY) return;
+
+  frameN++;
+  const gravity = GRAVITY_MIN + (GRAVITY_MAX - GRAVITY_MIN) * Math.min(frameN / GRAVITY_RAMP, 1);
+  nerdVY = Math.min(nerdVY + gravity, 13);
+  nerdY += nerdVY;
+
+  if (frameN % PIPE_INTERVAL === 0) spawnPipe();
+
+  const sp = pipeSpeed();
+  for (const p of pipes) {
+    p.x -= sp;
+    if (!p.scored && p.x + PIPE_W < NERD_X) {
+      p.scored = true; score++;
+      burst(NERD_X+20, nerdY, '#f1c40f', 10);
+      addFloat('+1', NERD_X+30, nerdY-22, '#f1c40f');
+    }
+  }
+  pipes = pipes.filter(p => p.x + PIPE_W > -20);
+
+  if (hitTest()) {
+    hiScore = Math.max(hiScore, score);
+    localStorage.setItem('cn_hi', hiScore);
+    shakeTicks = 24;
+    burst(NERD_X, nerdY, '#e74c3c', 14);
+    addFloat('OUCH!', NERD_X, nerdY-32, '#ff4444');
+    state = S.DEAD;
+  }
+}
+
+// ── Render ────────────────────────────────────────────────────────────────────
+function render() {
+  ctx.save();
+  if (shakeTicks > 0) {
+    shakeTicks--;
+    const s = shakeTicks / 24;
+    ctx.translate((Math.random()-0.5)*10*s, (Math.random()-0.5)*10*s);
+  }
+
+  drawBg();
+
+  if (state !== S.PERM && state !== S.CALIB) {
+    for (const p of pipes) {
+      drawBookPile(p.x, p.gapCenter, true);
+      drawBookPile(p.x, p.gapCenter, false);
+    }
+    drawNerd(NERD_X, nerdY, nerdVY);
+    updateParticles();
+    updateFloats();
+  }
+
+  ctx.restore();
+
+  // overlays
+  switch (state) {
+    case S.PERM:  drawPermScreen();  break;
+    case S.CALIB: drawCalibScreen(); break;
+    case S.READY: drawReadyScreen(); break;
+    case S.PLAY:  drawHUD();         break;
+    case S.DEAD:  drawDeadScreen();  break;
+  }
+}
+
+// ── Game loop ─────────────────────────────────────────────────────────────────
+function loop() {
+  if (state !== S.PERM) {
+    const { clapped, peak } = pollClap();
+
+    if (state === S.CALIB && clapped) {
+      calibPeaks.push(peak);
+      burst(W/2, 232, '#27ae60');
+      if (calibPeaks.length === CALIB_CLAPS) {
+        const avg = calibPeaks.reduce((a,b) => a+b, 0) / CALIB_CLAPS;
+        clapThresh = avg * 0.72;
+        setTimeout(() => { initGame(); state = S.READY; }, 950);
+      }
+    } else if (state === S.READY && clapped) {
+      state = S.PLAY;
+    } else if (state === S.PLAY && clapped) {
+      nerdVY = JUMP_VEL;
+      burst(NERD_X-10, nerdY, 'rgba(180,210,255,0.9)', 6);
+    } else if (state === S.DEAD && clapped) {
+      initGame(); state = S.PLAY;
+    }
+  }
+
+  update();
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+canvas.addEventListener('click', async () => {
+  if (state === S.PERM) await startMic();
+});
+
+// spacebar fallback (handy for local dev)
+window.addEventListener('keydown', e => {
+  if (e.code !== 'Space') return;
+  e.preventDefault();
+  if (state === S.PLAY)  { nerdVY = JUMP_VEL; clapFlash = 1; }
+  if (state === S.READY) { state = S.PLAY; }
+  if (state === S.DEAD)  { initGame(); state = S.PLAY; }
+});
+
+// ── Bootstrap ─────────────────────────────────────────────────────────────────
+hiScore = parseInt(localStorage.getItem('cn_hi') || '0', 10);
+initGame();
+loop();
+</script>
+</body>
+</html>
